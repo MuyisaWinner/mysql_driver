@@ -31,6 +31,10 @@ class MySQLConnection {
   Future<void> Function(Uint8List data)? _responseCallback;
   final List<void Function()> _onCloseCallbacks = [];
   bool _inTransaction = false;
+
+  /// Request waiting for the server response (execute, prepare, statement
+  /// execute). Failed when the connection closes, so it does not wait forever.
+  Completer<Object?>? _requestCompleter;
   final bool _secure;
   final List<int> _incompleteBufferData = [];
   Object? _lastError;
@@ -159,6 +163,7 @@ class MySQLConnection {
   void _handleSocketClose() {
     _connected = false;
     _socket.destroy();
+    _failPendingRequest();
 
     for (var element in _onCloseCallbacks) {
       element();
@@ -473,6 +478,7 @@ class MySQLConnection {
     );
 
     final completer = Completer<IResultSet>();
+    _requestCompleter = completer;
 
     /**
      * 0 - initial
@@ -648,17 +654,24 @@ class MySQLConnection {
     }
     _inTransaction = true;
 
-    await execute("START TRANSACTION");
-
+    // the flag is always reset: a failed START TRANSACTION, COMMIT or
+    // ROLLBACK (closed connection...) must not leave the connection marked
+    // "in transaction" forever
     try {
-      final result = await callback(this);
-      await execute("COMMIT");
+      await execute("START TRANSACTION");
+      try {
+        final result = await callback(this);
+        await execute("COMMIT");
+        return result;
+      } catch (e) {
+        // keep the original error if the rollback fails too
+        try {
+          await execute("ROLLBACK");
+        } catch (_) {}
+        rethrow;
+      }
+    } finally {
       _inTransaction = false;
-      return result;
-    } catch (e) {
-      await execute("ROLLBACK");
-      _inTransaction = false;
-      rethrow;
     }
   }
 
@@ -756,6 +769,7 @@ class MySQLConnection {
     );
 
     final completer = Completer<PreparedStmt>();
+    _requestCompleter = completer;
 
     /**
      * 0 - initial
@@ -878,6 +892,7 @@ class MySQLConnection {
     );
 
     final completer = Completer<IResultSet>();
+    _requestCompleter = completer;
 
     /**
      * 0 - initial
@@ -1122,6 +1137,7 @@ class MySQLConnection {
     if (_socketSubscription != null) {
       _socketSubscription!.cancel();
     }
+    _failPendingRequest();
 
     _socket.destroy();
     _incompleteBufferData.clear();
@@ -1138,6 +1154,20 @@ class MySQLConnection {
     _inTransaction = false;
     _incompleteBufferData.clear();
     _lastError = null;
+  }
+
+  /// Fails the request waiting for a response, if any (connection closed).
+  void _failPendingRequest() {
+    final completer = _requestCompleter;
+    _requestCompleter = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.completeError(
+        MySQLClientException(
+          "Connection closed while waiting for server response",
+        ),
+        StackTrace.current,
+      );
+    }
   }
 
   Future<void> _waitForState(_MySQLConnectionState state) async {

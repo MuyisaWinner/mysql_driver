@@ -163,6 +163,10 @@ class MySQLConnectionPool {
   void _releaseConnection(MySQLConnection conn) {
     // remove from active
     _activeConnections.remove(conn);
-    _idleConnections.add(conn);
+    // a connection closed while in use (query error, server timeout...) is
+    // dropped: putting it back would make every later query fail
+    if (conn.connected && !_idleConnections.contains(conn)) {
+      _idleConnections.add(conn);
+    }
   }
 }
